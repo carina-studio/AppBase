@@ -1,6 +1,11 @@
-﻿using System;
+﻿using CarinaStudio.Native;
+using System;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -13,6 +18,10 @@ namespace CarinaStudio
     /// </summary>
     public static class Platform
     {
+		// Constants.
+		const int DBusCallingTimeout = 5000;
+
+
 		// Fields.
 		static bool? isOpeningFileManagerSupported;
 		static bool? isOpeningLinkSupported;
@@ -72,10 +81,8 @@ namespace CarinaStudio
 					return latestVersion;
 				}
 			}
-			// ReSharper disable EmptyGeneralCatchClause
 			catch
-			{ }
-			// ReSharper restore EmptyGeneralCatchClause
+			{ /* best effort */ }
 			return null;
 		}
 
@@ -97,6 +104,42 @@ namespace CarinaStudio
 		/// <returns>Task of getting version. The result will be null if .NET Runtime is not installed on device.</returns>
 		public static async Task<Version?> GetInstalledRuntimeVersionAsync(bool stableVersionOnly, CancellationToken cancellationToken) =>
 			await Task.Run(() => GetInstalledRuntimeVersion(stableVersionOnly), cancellationToken);
+
+
+		// Group full paths of files or directories by their parent directories, in the order which the directories first appear.
+		internal static IList<(string DirectoryPath, IList<string> Paths)> GroupPathsByDirectory(IEnumerable<string> paths)
+		{
+			// group paths
+			var groups = new List<(string DirectoryPath, IList<string> Paths)>();
+			var groupIndices = new Dictionary<string, int>(IsWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+			foreach (var path in paths)
+			{
+				// get full path and directory
+				string fullPath;
+				string? directoryPath;
+				try
+				{
+					fullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+					directoryPath = Path.GetDirectoryName(fullPath);
+				}
+				catch
+				{
+					continue;
+				}
+				if (string.IsNullOrEmpty(directoryPath))
+					continue;
+
+				// add to group
+				if (groupIndices.TryGetValue(directoryPath, out var groupIndex))
+					groups[groupIndex].Paths.Add(fullPath);
+				else
+				{
+					groupIndices[directoryPath] = groups.Count;
+					groups.Add((directoryPath, new List<string> { fullPath }));
+				}
+			}
+			return groups;
+		}
 
 
 		/// <summary>
@@ -239,7 +282,7 @@ namespace CarinaStudio
 						return linuxDesktop.Value;
 					if (IsLinux)
 					{
-						var env = Environment.GetEnvironmentVariable("XDG_CURRENT_DESKTOP")?.ToLower() ?? "";
+						var env = Environment.GetEnvironmentVariable("XDG_CURRENT_DESKTOP")?.ToLower(CultureInfo.InvariantCulture) ?? "";
 						if (env.Contains("gnome"))
 							linuxDesktop = LinuxDesktop.Gnome;
 						else if (env.Contains("kde"))
@@ -298,10 +341,8 @@ namespace CarinaStudio
 												return LinuxDistribution.Fedora;
 										}
 									}
-									// ReSharper disable EmptyGeneralCatchClause
 									catch
-									{ }
-									// ReSharper restore EmptyGeneralCatchClause
+									{ /* best effort */ }
 									return LinuxDistribution.RedHat;
 								}
 								if (data.Contains("(Ubuntu"))
@@ -334,10 +375,8 @@ namespace CarinaStudio
 			{
 				isDirectory = Directory.Exists(path);
 			}
-			// ReSharper disable EmptyGeneralCatchClause
 			catch
-			{ }
-			// ReSharper restore EmptyGeneralCatchClause
+			{ /* best effort */ }
 
 			// open file manager
 			using var process = new Process();
@@ -396,13 +435,175 @@ namespace CarinaStudio
 							Arguments = isDirectory ? path : (Path.GetDirectoryName(path) ?? ""),
 						});
 					}
-					// ReSharper disable EmptyGeneralCatchClause
 					catch
-					{ }
-					// ReSharper restore EmptyGeneralCatchClause
+					{ /* best effort */ }
 				}
 			}
 		});
+
+
+		/// <summary>
+		/// Open system file manager and select given files or directories.
+		/// </summary>
+		/// <param name="paths">Paths of files or directories to select.</param>
+		/// <remarks>
+		/// All items are selected in Finder on macOS, in File Explorer on Windows, and on Linux in the file manager which implements the org.freedesktop.FileManager1 D-Bus interface.
+		/// Items in different directories are shown in one window per directory. When items cannot be selected, the first item is shown by <see cref="OpenFileManager(string)"/> instead.
+		/// A single path is also shown by <see cref="OpenFileManager(string)"/>, which opens a directory rather than selecting it.
+		/// </remarks>
+		public static void OpenFileManager(IEnumerable<string> paths)
+		{
+			// show single item
+			ArgumentNullException.ThrowIfNull(paths);
+			var pathArray = paths.ToArray();
+			if (pathArray.Length == 0)
+				return;
+			if (pathArray.Length == 1)
+			{
+				OpenFileManager(pathArray[0]);
+				return;
+			}
+
+			// show items
+			Task.Run(() =>
+			{
+				// group items by directory
+				var groups = GroupPathsByDirectory(pathArray);
+				if (groups.Count == 0)
+					return;
+
+				// select items
+				try
+				{
+					if (IsWindows)
+						OpenFileManagerOnWindows(groups);
+					else if (IsMacOS)
+						OpenFileManagerOnMacOS(groups);
+					else if (IsLinux && IsNotAndroid)
+						OpenFileManagerOnLinux(groups);
+					return;
+				}
+				catch
+				{ /* best effort */ }
+
+				// fall back to showing the first item
+				OpenFileManager(groups[0].Paths[0]);
+			});
+		}
+
+
+		// Select items in the file manager through the org.freedesktop.FileManager1 D-Bus interface.
+		static void OpenFileManagerOnLinux(IList<(string DirectoryPath, IList<string> Paths)> groups)
+		{
+			// build URIs of items
+			var uris = string.Join(',', groups.SelectMany(it => it.Paths).Select(it => "file://" + string.Join('/', it.Split('/').Select(Uri.EscapeDataString))));
+
+			// call ShowItems
+			using var process = Process.Start(new ProcessStartInfo("dbus-send")
+			{
+				ArgumentList =
+				{
+					"--session",
+					"--print-reply",
+					"--dest=org.freedesktop.FileManager1",
+					"--type=method_call",
+					"/org/freedesktop/FileManager1",
+					"org.freedesktop.FileManager1.ShowItems",
+					$"array:string:{uris}",
+					"string:",
+				},
+				RedirectStandardError = true,
+				RedirectStandardOutput = true,
+				UseShellExecute = false,
+			}) ?? throw new InvalidOperationException("Unable to start dbus-send.");
+
+			// check result
+			if (!process.WaitForExit(DBusCallingTimeout))
+			{
+				try
+				{
+					process.Kill();
+				}
+				catch
+				{ /* best effort */ }
+				throw new TimeoutException("Timeout calling org.freedesktop.FileManager1.ShowItems.");
+			}
+			if (process.ExitCode != 0)
+				throw new InvalidOperationException($"Unable to call org.freedesktop.FileManager1.ShowItems, exit code: {process.ExitCode}.");
+		}
+
+
+		// Select items in Finder through NSWorkspace.
+		static void OpenFileManagerOnMacOS(IList<(string DirectoryPath, IList<string> Paths)> groups)
+		{
+			// load AppKit
+			if (!NativeLibrary.TryLoad(LibObjC.AppKitLib, out _))
+				throw new DllNotFoundException("Unable to load AppKit.");
+
+			// select items
+			var pool = LibObjC.objc_autoreleasePoolPush();
+			try
+			{
+				// create array of URLs
+				var urls = LibObjC.objc_msgSend(LibObjC.objc_getClass("NSMutableArray"), LibObjC.sel_registerName("array"));
+				if (urls == IntPtr.Zero)
+					throw new InvalidOperationException("Unable to create array of URLs.");
+				var nsStringClass = LibObjC.objc_getClass("NSString");
+				var nsUrlClass = LibObjC.objc_getClass("NSURL");
+				var addObjectSelector = LibObjC.sel_registerName("addObject:");
+				var fileUrlWithPathSelector = LibObjC.sel_registerName("fileURLWithPath:");
+				var stringWithUtf8StringSelector = LibObjC.sel_registerName("stringWithUTF8String:");
+				foreach (var path in groups.SelectMany(it => it.Paths))
+				{
+					var nsPath = LibObjC.objc_msgSend(nsStringClass, stringWithUtf8StringSelector, path);
+					var url = nsPath != IntPtr.Zero
+						? LibObjC.objc_msgSend(nsUrlClass, fileUrlWithPathSelector, nsPath)
+						: IntPtr.Zero;
+					if (url == IntPtr.Zero)
+						throw new InvalidOperationException($"Unable to create URL of '{path}'.");
+					LibObjC.objc_msgSend(urls, addObjectSelector, url);
+				}
+
+				// select items in Finder
+				var workspace = LibObjC.objc_msgSend(LibObjC.objc_getClass("NSWorkspace"), LibObjC.sel_registerName("sharedWorkspace"));
+				if (workspace == IntPtr.Zero)
+					throw new InvalidOperationException("Unable to get shared NSWorkspace.");
+				LibObjC.objc_msgSend(workspace, LibObjC.sel_registerName("activateFileViewerSelectingURLs:"), urls);
+			}
+			finally
+			{
+				LibObjC.objc_autoreleasePoolPop(pool);
+			}
+		}
+
+
+		// Select items in File Explorer, with one window per directory.
+		static void OpenFileManagerOnWindows(IList<(string DirectoryPath, IList<string> Paths)> groups)
+		{
+			// initialize COM
+			var isComInitialized = Win32.CoInitializeEx(IntPtr.Zero, Win32.COINIT_MULTITHREADED) >= 0;
+
+			// select items in each directory
+			try
+			{
+				foreach (var (directoryPath, paths) in groups)
+				{
+					try
+					{
+						SelectItemsInDirectoryOnWindows(directoryPath, paths);
+					}
+					catch
+					{
+						OpenFileManager(paths[0]);
+					}
+				}
+			}
+			finally
+			{
+				if (isComInitialized)
+					Win32.CoUninitialize();
+			}
+		}
 
 
 		/// <summary>
@@ -438,6 +639,45 @@ namespace CarinaStudio
 			catch
 			{
 				return false;
+			}
+		}
+
+
+		// Open the directory in File Explorer and select the items in it through SHOpenFolderAndSelectItems.
+		static void SelectItemsInDirectoryOnWindows(string directoryPath, IList<string> paths)
+		{
+			// get ID list of directory
+			var result = Win32.SHParseDisplayName(directoryPath, IntPtr.Zero, out var directoryIdList, 0, out _);
+			if (result != 0 || directoryIdList == IntPtr.Zero)
+				throw new InvalidOperationException($"Unable to get ID list of '{directoryPath}', error: 0x{result:X}.");
+
+			// select items
+			var itemIdLists = new List<IntPtr>(paths.Count);
+			try
+			{
+				// get ID lists of items, relative to the directory
+				var relativeItemIdLists = new List<IntPtr>(paths.Count);
+				foreach (var path in paths)
+				{
+					if (Win32.SHParseDisplayName(path, IntPtr.Zero, out var itemIdList, 0, out _) != 0 || itemIdList == IntPtr.Zero)
+						continue;
+					itemIdLists.Add(itemIdList);
+					relativeItemIdLists.Add(Win32.ILFindLastID(itemIdList));
+				}
+				if (relativeItemIdLists.Count == 0)
+					throw new InvalidOperationException($"Unable to get ID lists of items in '{directoryPath}'.");
+
+				// open directory and select items
+				result = Win32.SHOpenFolderAndSelectItems(directoryIdList, (uint)relativeItemIdLists.Count, relativeItemIdLists.ToArray(), 0);
+				if (result != 0)
+					throw new InvalidOperationException($"Unable to select items in '{directoryPath}', error: 0x{result:X}.");
+			}
+			finally
+			{
+				// release ID lists
+				foreach (var itemIdList in itemIdLists)
+					Win32.ILFree(itemIdList);
+				Win32.ILFree(directoryIdList);
 			}
 		}
 
