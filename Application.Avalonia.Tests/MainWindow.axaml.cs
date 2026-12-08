@@ -206,6 +206,21 @@ namespace CarinaStudio
         public async Task Test()
         {
             /*
+            var dialog1 = new AvnWindow
+            {
+                Title = "Dialog 1"
+            };
+            var dialog2 = new AvnWindow
+            {
+                Title = "Dialog 2"
+            };
+            _ = dialog1.ShowDialog(this);
+            await Task.Delay(1000);
+            _ = dialog2.ShowDialog(this);
+            return;
+            */
+            
+            /*
             this.textBlock?.RemoveFromParent();
             this.textBlock = null;
 
