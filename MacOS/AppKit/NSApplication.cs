@@ -53,9 +53,11 @@ public class NSApplication : NSResponder
     static Selector? IsRunningSelector;
     static Selector? KeyWindowSelector;
     static Selector? MainWindowSelector;
+    static Selector? ReplyToApplicationShouldTerminateSelector;
     static readonly Class? NSApplicationClass;
     static Selector? RunSelector;
     static Selector? SetActivationPolicySelector;
+    static Selector? TerminateSelector;
     static Selector? WindowsSelector;
     static readonly Lock syncLock = new();
 
@@ -367,6 +369,17 @@ public class NSApplication : NSResponder
 
 
     /// <summary>
+    /// Respond to application which is waiting for the reply of terminating, which was requested by returning <see cref="TerminateReply.TerminateLater"/> from the delegate.
+    /// </summary>
+    /// <param name="shouldTerminate">True to terminate the application.</param>
+    public void ReplyToApplicationShouldTerminate(bool shouldTerminate)
+    {
+        ReplyToApplicationShouldTerminateSelector ??= Selector.FromName("replyToApplicationShouldTerminate:");
+        this.SendMessage(ReplyToApplicationShouldTerminateSelector, shouldTerminate);
+    }
+
+
+    /// <summary>
     /// Start the main event loop.
     /// </summary>
     public void Run()
@@ -417,6 +430,17 @@ public class NSApplication : NSResponder
                 return _Current;
             }
         }
+    }
+
+
+    /// <summary>
+    /// Terminate the application.
+    /// </summary>
+    /// <param name="sender">Sender.</param>
+    public void Terminate(NSObject? sender = null)
+    {
+        TerminateSelector ??= Selector.FromName("terminate:");
+        this.SendMessage(TerminateSelector, sender);
     }
 
 

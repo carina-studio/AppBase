@@ -1,3 +1,4 @@
+using System;
 using System.Runtime.InteropServices;
 
 namespace CarinaStudio.MacOS.CoreGraphics;
@@ -9,6 +10,10 @@ public static class Display
 {
     // Native symbols.
     static readonly delegate*<uint, CGRect> CGDisplayBounds;
+    static readonly delegate*<uint, IntPtr> CGDisplayCopyDisplayMode;
+    static readonly delegate*<IntPtr, nuint> CGDisplayModeGetPixelHeight;
+    static readonly delegate*<IntPtr, nuint> CGDisplayModeGetPixelWidth;
+    static readonly delegate*<IntPtr, void> CGDisplayModeRelease;
     static readonly delegate*<uint, nuint> CGDisplayPixelsHigh;
     static readonly delegate*<uint, nuint> CGDisplayPixelsWide;
     static readonly delegate*<uint, uint*, uint*, CGError> CGGetActiveDisplayList;
@@ -27,6 +32,10 @@ public static class Display
         unsafe
         {
             CGDisplayBounds = (delegate*<uint, CGRect>)NativeLibrary.GetExport(libHandle, nameof(CGDisplayBounds));
+            CGDisplayCopyDisplayMode = (delegate*<uint, IntPtr>)NativeLibrary.GetExport(libHandle, nameof(CGDisplayCopyDisplayMode));
+            CGDisplayModeGetPixelHeight = (delegate*<IntPtr, nuint>)NativeLibrary.GetExport(libHandle, nameof(CGDisplayModeGetPixelHeight));
+            CGDisplayModeGetPixelWidth = (delegate*<IntPtr, nuint>)NativeLibrary.GetExport(libHandle, nameof(CGDisplayModeGetPixelWidth));
+            CGDisplayModeRelease = (delegate*<IntPtr, void>)NativeLibrary.GetExport(libHandle, nameof(CGDisplayModeRelease));
             CGDisplayPixelsHigh = (delegate*<uint, nuint>)NativeLibrary.GetExport(libHandle, nameof(CGDisplayPixelsHigh));
             CGDisplayPixelsWide = (delegate*<uint, nuint>)NativeLibrary.GetExport(libHandle, nameof(CGDisplayPixelsWide));
             CGGetActiveDisplayList = (delegate*<uint, uint*, uint*, CGError>)NativeLibrary.GetExport(libHandle, nameof(CGGetActiveDisplayList));
@@ -107,6 +116,33 @@ public static class Display
         if (displayCount == 1)
             return displays;
         return Invalid;
+    }
+
+
+    /// <summary>
+    /// Get size of given display in pixels, which is the resolution of the current display mode in backing pixels.
+    /// </summary>
+    /// <param name="display">ID of display.</param>
+    /// <returns>Size of display in pixels, or zero size if the current display mode is unavailable.</returns>
+    public static PixelSize GetDisplayPixelSize(uint display)
+    {
+        // get current mode of display
+        var displayMode = unsafe(CGDisplayCopyDisplayMode(display));
+        if (displayMode == IntPtr.Zero)
+            return new PixelSize(0, 0);
+
+        // get size from the mode
+        try
+        {
+            return new PixelSize((int)unsafe(CGDisplayModeGetPixelWidth(displayMode)), (int)unsafe(CGDisplayModeGetPixelHeight(displayMode)));
+        }
+        finally
+        {
+            unsafe
+            {
+                CGDisplayModeRelease(displayMode);
+            }
+        }
     }
 
 

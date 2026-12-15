@@ -80,14 +80,18 @@ public class NSWindow : NSResponder
 
 
     // Static fields.
+    static Selector? AddChildWindowSelector;
     static Property? AppearanceProperty;
+    static Selector? ChildWindowsSelector;
     static Selector? CloseSelector;
     static Property? ContentViewProperty;
     static Property? DelegateProperty;
+    static Selector? IgnoresMouseEventsSelector;
     static NSString? DidEnterFullScreenNotificationName;
     static NSString? DidExitFullScreenNotificationName;
     static Selector? InitWithRectAndScreenSelector;
     static Selector? InitWithRectSelector;
+    static Selector? IsMovableSelector;
     static Selector? MakeKeyAndOrderFrontSelector;
     static readonly Class? NSWindowClass;
     static Selector? OrderBackSelector;
@@ -95,6 +99,10 @@ public class NSWindow : NSResponder
     static Selector? OrderFrontSelector;
     static Selector? OrderOutSelector;
     static Selector? OrderRelativeToSelector;
+    static Selector? ParentWindowSelector;
+    static Selector? RemoveChildWindowSelector;
+    static Selector? SetIgnoresMouseEventsSelector;
+    static Selector? SetMovableSelector;
     static Selector? SetStyleMaskSelector;
     static Property? SubtitleProperty;
     static Selector? StandardWindowButtonForStyleSelector;
@@ -107,6 +115,7 @@ public class NSWindow : NSResponder
     static Property? ToolbarStyleProperty;
     static NSString? WillEnterFullScreenNotificationName;
     static NSString? WillExitFullScreenNotificationName;
+    static Selector? WindowNumberSelector;
 
 
     // Static initializer.
@@ -170,6 +179,18 @@ public class NSWindow : NSResponder
 
 
     /// <summary>
+    /// Add given window as child window which is moved and ordered together with this window.
+    /// </summary>
+    /// <param name="childWindow">Child window.</param>
+    /// <param name="place">Place of child window relative to this window.</param>
+    public void AddChildWindow(NSWindow childWindow, OrderingMode place)
+    {
+        AddChildWindowSelector ??= Selector.FromName("addChildWindow:ordered:");
+        this.SendMessage(AddChildWindowSelector, childWindow, (long)place);
+    }
+
+
+    /// <summary>
     /// Get or set appearance of window.
     /// </summary>
     public NSAppearance? Appearance
@@ -183,6 +204,19 @@ public class NSWindow : NSResponder
         {
             AppearanceProperty ??= NSWindowClass!.GetProperty("appearance").AsNonNull();
             this.SetProperty(AppearanceProperty, (NSObject?)value);
+        }
+    }
+
+
+    /// <summary>
+    /// Get array of child windows.
+    /// </summary>
+    public NSArray<NSWindow> ChildWindows
+    {
+        get
+        {
+            ChildWindowsSelector ??= Selector.FromName("childWindows");
+            return this.SendMessage<NSArray<NSWindow>>(ChildWindowsSelector);
         }
     }
 
@@ -282,6 +316,42 @@ public class NSWindow : NSResponder
     
 
     /// <summary>
+    /// Get or set whether the window is transparent to mouse events or not.
+    /// </summary>
+    public bool IgnoresMouseEvents
+    {
+        get
+        {
+            IgnoresMouseEventsSelector ??= Selector.FromName("ignoresMouseEvents");
+            return this.SendMessage<bool>(IgnoresMouseEventsSelector);
+        }
+        set
+        {
+            SetIgnoresMouseEventsSelector ??= Selector.FromName("setIgnoresMouseEvents:");
+            this.SendMessage(SetIgnoresMouseEventsSelector, value);
+        }
+    }
+
+
+    /// <summary>
+    /// Get or set whether the window can be moved by clicking in its title bar or background or not.
+    /// </summary>
+    public bool IsMovable
+    {
+        get
+        {
+            IsMovableSelector ??= Selector.FromName("isMovable");
+            return this.SendMessage<bool>(IsMovableSelector);
+        }
+        set
+        {
+            SetMovableSelector ??= Selector.FromName("setMovable:");
+            this.SendMessage(SetMovableSelector, value);
+        }
+    }
+
+
+    /// <summary>
     /// Show the window.
     /// </summary>
     public void MakeKeyAndOrderFront()
@@ -338,6 +408,30 @@ public class NSWindow : NSResponder
     {
         OrderOutSelector ??= Selector.FromName("orderOut:");
         this.SendMessage(OrderOutSelector, sender);
+    }
+
+
+    /// <summary>
+    /// Get parent window if this window is a child window.
+    /// </summary>
+    public NSWindow? ParentWindow
+    {
+        get
+        {
+            ParentWindowSelector ??= Selector.FromName("parentWindow");
+            return this.SendMessage<NSWindow?>(ParentWindowSelector);
+        }
+    }
+
+
+    /// <summary>
+    /// Remove given child window.
+    /// </summary>
+    /// <param name="childWindow">Child window.</param>
+    public void RemoveChildWindow(NSWindow childWindow)
+    {
+        RemoveChildWindowSelector ??= Selector.FromName("removeChildWindow:");
+        this.SendMessage(RemoveChildWindowSelector, childWindow);
     }
 
 
@@ -519,6 +613,19 @@ public class NSWindow : NSResponder
         {
             WillExitFullScreenNotificationName ??= new NSString("NSWindowWillExitFullScreenNotification");
             return WillExitFullScreenNotificationName;
+        }
+    }
+
+
+    /// <summary>
+    /// Get the number which identifies the window in window server, or a non-positive value if the window doesn't have a window device.
+    /// </summary>
+    public long WindowNumber
+    {
+        get
+        {
+            WindowNumberSelector ??= Selector.FromName("windowNumber");
+            return this.SendMessage<long>(WindowNumberSelector);
         }
     }
 }

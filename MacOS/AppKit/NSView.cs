@@ -78,6 +78,7 @@ public class NSView : NSResponder
     static Selector? SafeAreaInsetsSelector;
     static Selector? SafeAreaRectSelector;
     static Selector? SetAutoresizingMaskSelector;
+    static Selector? SetFrameSelector;
     static Selector? SetTranslatesAutoresizingMaskIntoConstraintsSelector;
     static Selector? SubViewsSelector;
     static Selector? SuperViewSelector;
@@ -409,8 +410,9 @@ public class NSView : NSResponder
         }
         set 
         {
-            FrameProperty ??= NSViewClass!.GetProperty("frame").AsNonNull();
-            this.SetProperty(FrameProperty, value);
+            // [Workaround] Objective-C runtime reports 'frame' as read-only property, so call the setter directly
+            SetFrameSelector ??= Selector.FromName("setFrame:");
+            this.SendMessage(SetFrameSelector, value);
         }
     }
 
