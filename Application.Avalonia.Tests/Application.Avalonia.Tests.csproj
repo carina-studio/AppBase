@@ -15,12 +15,11 @@
     <ItemGroup>
         <PackageReference Include="Avalonia" Version="$(AvaloniaVersion)"/>
         <PackageReference Include="Avalonia.Controls.ColorPicker" Version="$(AvaloniaVersion)"/>
-        <PackageReference Include="Avalonia.Controls.DataGrid" Version="$(AvaloniaVersion)"/>
         <PackageReference Include="Avalonia.Desktop" Version="$(AvaloniaVersion)"/>
         <PackageReference Include="Avalonia.Themes.Fluent" Version="$(AvaloniaVersion)"/>
         <PackageReference Include="Microsoft.Extensions.Logging" Version="8.0.0"/>
         <!-- Pinned to resolve GHSA-xrw6-gwf8-vvr9 in the version referenced by Avalonia.X11. -->
-        <PackageReference Include="Tmds.DBus.Protocol" Version="0.92.0"/>
+        <PackageReference Include="Tmds.DBus.Protocol" Version="0.94.1"/>
     </ItemGroup>
 
     <ItemGroup>
@@ -34,7 +33,6 @@
 
     <ItemGroup>
         <TrimmerRootAssembly Include="Avalonia.Controls.ColorPicker"/>
-        <TrimmerRootAssembly Include="Avalonia.Controls.DataGrid"/>
     </ItemGroup>
 
 </Project>

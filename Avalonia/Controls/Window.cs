@@ -1,12 +1,12 @@
 ﻿using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Threading;
-using CarinaStudio.MacOS.AppKit;
 using CarinaStudio.MacOS.ObjectiveC;
 using CarinaStudio.Threading;
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Threading;
 
 namespace CarinaStudio.Controls;
@@ -36,11 +36,22 @@ public class Window : Avalonia.Controls.Window, ISynchronizable
 
 	// Constants.
 	const int InitSizeCorrectionTimeout = 100;
+	const long NSWindowOrderingModeAbove = 1;
+
+
+	// Static fields.
+	static Selector? AddChildWindowSelector;
+	static PropertyInfo? GotInputWhenDisabledProperty;
+	static readonly ConditionalWeakTable<Avalonia.Controls.Window, StrongBox<Action?>> OriginalGotInputWhenDisabledHandlers = new();
+	static Selector? ParentWindowSelector;
+	static Selector? RemoveChildWindowSelector;
+	static MethodInfo? SetEnabledMethod;
+	static Selector? SetMovableSelector;
+	static MethodInfo? SetParentMethod;
 
 
 	// Fields.
 	readonly ScheduledAction activateLastDialogAction;
-	readonly ScheduledAction checkDialogsAction;
 	readonly IList<(Avalonia.Controls.Window, bool)> children;
 	readonly ScheduledAction clearInitSizeObserversAction;
 	int dialogCount;
@@ -60,8 +71,27 @@ public class Window : Avalonia.Controls.Window, ISynchronizable
 	static Window()
 	{
 		// track child windows of all kinds of Avalonia windows, including the ones which are not derived from this class
-		OwnerProperty.Changed.AddClassHandler<Avalonia.Controls.Window>((_, e) =>
+		OwnerProperty.Changed.AddClassHandler<Avalonia.Controls.Window>((window, e) =>
 		{
+			// detach from native parent window if the window is no longer owned
+			if (e.NewValue is null)
+				AttachToNativeParentWindow(window, null);
+
+			// update chains of dialogs, including the one which contains the owner because Avalonia may enable the owner again
+			if (e.OldValue is Avalonia.Controls.Window oldOwner)
+			{
+				UpdateDialogChain(oldOwner);
+				if (oldOwner.Owner is Avalonia.Controls.Window ownerOfOldOwner)
+					UpdateDialogChain(ownerOfOldOwner);
+			}
+			if (e.NewValue is Avalonia.Controls.Window newOwner)
+			{
+				UpdateDialogChain(newOwner);
+				if (newOwner.Owner is Avalonia.Controls.Window ownerOfNewOwner)
+					UpdateDialogChain(ownerOfNewOwner);
+			}
+
+			// notify owners
 			(e.OldValue as Window)?.OnChildWindowRemoved();
 			(e.NewValue as Window)?.OnChildWindowAdded();
 		});
@@ -87,29 +117,6 @@ public class Window : Avalonia.Controls.Window, ISynchronizable
 			}
 			lastDialog?.Activate();
 		});
-		this.checkDialogsAction = new ScheduledAction(() =>
-		{
-			static void RefreshChildWindowPositions(Avalonia.Controls.Window parent)
-			{
-				if (Platform.IsNotMacOS)
-					return;
-				var childWindows = parent is Window window
-					? window.children
-					: GetInternalChildWindows(parent);
-				if (childWindows == null || childWindows.Count == 0)
-					return;
-				foreach (var (childWindow, _) in childWindows)
-				{
-					// [Workaround] modal dialog may be hidden behind its owner on macOS when another modal dialog is shown by the same owner.
-					// Bring dialogs to front as well, in the order they were opened, so the most recently opened one stays on top.
-					var handle = (childWindow.TryGetPlatformHandle()?.Handle).GetValueOrDefault();
-					var childNSWindow = NSObject.FromHandle<NSWindow>(handle);
-					childNSWindow?.OrderFront();
-					RefreshChildWindowPositions(childWindow);
-				}
-			}
-			RefreshChildWindowPositions(this);
-		});
 		this.clearInitSizeObserversAction = new(() =>
 		{
 			this.initHeightObserverToken!.Dispose();
@@ -126,17 +133,68 @@ public class Window : Avalonia.Controls.Window, ISynchronizable
 		// attach to self
 		this.initHeightObserverToken = this.GetObservable(HeightProperty).Subscribe(this.OnInitialHeightChanged);
 		this.initWidthObserverToken = this.GetObservable(WidthProperty).Subscribe(this.OnInitialWidthChanged);
-		this.GetObservable(IsActiveProperty).Subscribe(isActive =>
-		{
-			if (isActive)
-				this.checkDialogsAction.Schedule();
-		});
 		this.AddHandler(PointerWheelChangedEvent, (_, e) =>
 		{
 			if (this.HasDialogs)
 				e.Handled = true;
 		}, Avalonia.Interactivity.RoutingStrategies.Tunnel);
 		this.PositionChanged += this.OnInitialPositionChanged;
+	}
+
+
+	// Attach the window to the parent window as child window natively on macOS.
+	static void AttachToNativeParentWindow(Avalonia.Controls.Window window, Avalonia.Controls.Window? parentWindow)
+	{
+		// get handles of windows
+		if (Platform.IsNotMacOS)
+			return;
+		var handle = (window.TryGetPlatformHandle()?.Handle).GetValueOrDefault();
+		if (handle == IntPtr.Zero)
+			return;
+		var parentHandle = parentWindow is null
+			? IntPtr.Zero
+			: (parentWindow.TryGetPlatformHandle()?.Handle).GetValueOrDefault();
+
+		// check current parent window
+		ParentWindowSelector ??= Selector.FromName("parentWindow");
+		var currentParentHandle = NSObject.SendMessage<IntPtr>(handle, ParentWindowSelector);
+		if (currentParentHandle == parentHandle)
+			return;
+
+		// detach from current parent window
+		if (currentParentHandle != IntPtr.Zero)
+		{
+			RemoveChildWindowSelector ??= Selector.FromName("removeChildWindow:");
+			NSObject.SendMessage(currentParentHandle, RemoveChildWindowSelector, handle);
+		}
+
+		// attach to new parent window
+		if (parentHandle != IntPtr.Zero)
+		{
+			AddChildWindowSelector ??= Selector.FromName("addChildWindow:ordered:");
+			NSObject.SendMessage(parentHandle, AddChildWindowSelector, handle, NSWindowOrderingModeAbove);
+		}
+	}
+
+
+	// Find the dialog which was shown last by the window.
+	static Avalonia.Controls.Window? FindLastDialog(Avalonia.Controls.Window window)
+	{
+		// get child windows
+		var childWindows = window is Window csWindow
+			? csWindow.children
+			: GetInternalChildWindows(window);
+		if (childWindows is null)
+			return null;
+
+		// find the last dialog
+		var lastDialog = (Avalonia.Controls.Window?)null;
+		foreach (var (childWindow, isDialog) in childWindows)
+		{
+			if (isDialog)
+				lastDialog = childWindow;
+		}
+		return lastDialog;
 	}
 
 
@@ -149,6 +207,21 @@ public class Window : Avalonia.Controls.Window, ISynchronizable
 	/// Get whether at least one dialog owned by this window is shown or not.
 	/// </summary>
 	public bool HasDialogs => this.hasDialogs;
+
+
+	// Replace the handler of input received while the window is disabled on macOS.
+	static void InstallGotInputWhenDisabledHandler(Avalonia.Controls.Window window)
+	{
+		// check state
+		var platformImpl = window.PlatformImpl;
+		if (platformImpl is null || OriginalGotInputWhenDisabledHandlers.TryGetValue(window, out _))
+			return;
+
+		// replace handler and keep the original one
+		GotInputWhenDisabledProperty ??= typeof(Avalonia.Platform.IWindowImpl).GetProperty("GotInputWhenDisabled", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic).AsNonNull();
+		OriginalGotInputWhenDisabledHandlers.Add(window, new((Action?)GotInputWhenDisabledProperty.GetValue(platformImpl)));
+		GotInputWhenDisabledProperty.SetValue(platformImpl, new Action(() => OnGotInputWhenDisabled(window)));
+	}
 
 
 	/// <summary>
@@ -253,7 +326,6 @@ public class Window : Avalonia.Controls.Window, ISynchronizable
 	void OnChildWindowAdded()
 	{
 		this.UpdateDialogCount();
-		this.checkDialogsAction.Schedule();
 	}
 
 
@@ -262,10 +334,9 @@ public class Window : Avalonia.Controls.Window, ISynchronizable
 	{
 		var prevDialogCount = this.dialogCount;
 		this.UpdateDialogCount();
-		this.checkDialogsAction.Schedule();
 
 		// [Workaround] Avalonia activates the owner when a modal dialog is closed, but on macOS the owner cannot become key window
-		// while another modal dialog is still shown, so it is only brought to front and hides the remaining dialogs behind it.
+		// while another modal dialog is still shown, so none of the windows becomes key window.
 		// Activate the most recently opened dialog instead.
 		if (Platform.IsMacOS && this.dialogCount > 0 && this.dialogCount < prevDialogCount)
 			this.activateLastDialogAction.Schedule();
@@ -291,6 +362,37 @@ public class Window : Avalonia.Controls.Window, ISynchronizable
 	/// <param name="measuredSize">Measured size.</param>
 	protected virtual void OnFirstMeasurementCompleted(Size measuredSize)
 	{ }
+
+
+	// Called when the window received input while it is disabled on macOS.
+	static void OnGotInputWhenDisabled(Avalonia.Controls.Window window)
+	{
+		// find the dialog which should receive input, which is the dialog shown last by the window or by the owner of the window
+		var dialog = FindLastDialog(window);
+		if (dialog is null && window.Owner is Avalonia.Controls.Window owner && IsDialogWindow(owner, window))
+		{
+			dialog = FindLastDialog(owner);
+			if (ReferenceEquals(dialog, window))
+				dialog = null;
+		}
+
+		// activate the dialog at the end of the chain
+		if (dialog is not null)
+		{
+			var nextDialog = FindLastDialog(dialog);
+			while (nextDialog is not null)
+			{
+				dialog = nextDialog;
+				nextDialog = FindLastDialog(dialog);
+			}
+			dialog.Activate();
+			return;
+		}
+
+		// use the original handler
+		if (OriginalGotInputWhenDisabledHandlers.TryGetValue(window, out var handler))
+			handler.Value?.Invoke();
+	}
 
 
 	// Called when initial height of window changed.
@@ -445,6 +547,57 @@ public class Window : Avalonia.Controls.Window, ISynchronizable
 	/// <inheritdoc/>
 	[ThreadSafe]
 	SynchronizationContext ISynchronizable.SynchronizationContext => this.SynchronizationContext;
+
+
+	// Update native parents and enabled states of dialogs owned by the window on macOS.
+	static void UpdateDialogChain(Avalonia.Controls.Window owner)
+	{
+		// check state
+		if (Platform.IsNotMacOS)
+			return;
+		var parent = owner.PlatformImpl;
+		if (parent is null)
+			return;
+		var childWindows = owner is Window csWindow
+			? csWindow.children
+			: GetInternalChildWindows(owner);
+		var lastDialog = FindLastDialog(owner);
+		if (childWindows is null || lastDialog is null)
+			return;
+
+		// [Workaround] Avalonia activates a modal dialog again right after it becomes key window on macOS, so modal dialogs of the same owner
+		// which become key window at the same time keep taking key window from each other. Make each dialog be the native child of the dialog
+		// shown before it, so that only the dialog shown last can become key window and it is brought to front together with the others.
+		// Dialogs shown before it are disabled, and input received by disabled windows is redirected to it.
+		// Dialogs are also attached as child windows of AppKit so that the window server keeps them above their parents. Otherwise, the owner
+		// is brought to front for a moment before Avalonia brings the dialogs to front again when clicking on it, which makes the windows flicker.
+		// Since child windows of AppKit are moved with their parents, dialogs shown before the last one cannot be moved.
+		SetEnabledMethod ??= typeof(Avalonia.Platform.IWindowImpl).GetMethod("SetEnabled", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic).AsNonNull();
+		SetParentMethod ??= typeof(Avalonia.Platform.IWindowImpl).GetMethod("SetParent", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic).AsNonNull();
+		InstallGotInputWhenDisabledHandler(owner);
+		var parentWindow = owner;
+		foreach (var (childWindow, isDialog) in childWindows)
+		{
+			if (!isDialog)
+				continue;
+			var platformImpl = childWindow.PlatformImpl;
+			if (platformImpl is null)
+				continue;
+			var isActiveDialog = ReferenceEquals(childWindow, lastDialog) && FindLastDialog(childWindow) is null;
+			InstallGotInputWhenDisabledHandler(childWindow);
+			SetParentMethod.Invoke(platformImpl, [ parent ]);
+			SetEnabledMethod.Invoke(platformImpl, [ isActiveDialog ]);
+			AttachToNativeParentWindow(childWindow, parentWindow);
+			var handle = (childWindow.TryGetPlatformHandle()?.Handle).GetValueOrDefault();
+			if (handle != IntPtr.Zero)
+			{
+				SetMovableSelector ??= Selector.FromName("setMovable:");
+				NSObject.SendMessage(handle, SetMovableSelector, isActiveDialog);
+			}
+			parent = platformImpl;
+			parentWindow = childWindow;
+		}
+	}
 
 
 	// Update number of dialogs owned by this window.
