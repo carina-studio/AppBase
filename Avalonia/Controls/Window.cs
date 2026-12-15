@@ -1,6 +1,10 @@
 ﻿using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Chrome;
+using Avalonia.Input;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
+using CarinaStudio.MacOS.AppKit;
 using CarinaStudio.MacOS.ObjectiveC;
 using CarinaStudio.Threading;
 using System;
@@ -36,14 +40,24 @@ public class Window : Avalonia.Controls.Window, ISynchronizable
 
 	// Constants.
 	const int InitSizeCorrectionTimeout = 100;
+	const ulong NSEventTypeLeftMouseDown = 1;
 	const long NSWindowOrderingModeAbove = 1;
 
 
 	// Static fields.
 	static Selector? AddChildWindowSelector;
+	static Selector? BoundsSelector;
+	static Selector? ContentViewSelector;
+	static Selector? ConvertPointFromViewSelector;
+	static Selector? CurrentEventSelector;
+	static Selector? EventTypeSelector;
+	static Selector? EventWindowSelector;
 	static PropertyInfo? GotInputWhenDisabledProperty;
+	static Selector? IsFlippedSelector;
+	static Selector? LocationInWindowSelector;
 	static readonly ConditionalWeakTable<Avalonia.Controls.Window, StrongBox<Action?>> OriginalGotInputWhenDisabledHandlers = new();
 	static Selector? ParentWindowSelector;
+	static Selector? PerformWindowDragSelector;
 	static Selector? RemoveChildWindowSelector;
 	static MethodInfo? SetEnabledMethod;
 	static Selector? SetMovableSelector;
@@ -367,6 +381,9 @@ public class Window : Avalonia.Controls.Window, ISynchronizable
 	// Called when the window received input while it is disabled on macOS.
 	static void OnGotInputWhenDisabled(Avalonia.Controls.Window window)
 	{
+		// move the window if the input is pressing on the area which moves the window
+		TryPerformWindowDragWhenDisabled(window);
+
 		// find the dialog which should receive input, which is the dialog shown last by the window or by the owner of the window
 		var dialog = FindLastDialog(window);
 		if (dialog is null && window.Owner is Avalonia.Controls.Window owner && IsDialogWindow(owner, window))
@@ -547,6 +564,57 @@ public class Window : Avalonia.Controls.Window, ISynchronizable
 	/// <inheritdoc/>
 	[ThreadSafe]
 	SynchronizationContext ISynchronizable.SynchronizationContext => this.SynchronizationContext;
+
+
+	// Start moving the window natively if the left mouse button is being pressed on the area which moves the window.
+	// Avalonia moves a window which extends its client area into the title bar by hit-testing the pressed point in
+	// managed code, which never receives the input while the window is disabled.
+	static void TryPerformWindowDragWhenDisabled(Avalonia.Controls.Window window)
+	{
+		// check state
+		if (!window.IsExtendedIntoWindowDecorations)
+			return;
+		var handle = (window.TryGetPlatformHandle()?.Handle).GetValueOrDefault();
+		var app = NSApplication.Current;
+		if (handle == IntPtr.Zero || app is null)
+			return;
+
+		// get the event of pressing left mouse button on the window which is being handled
+		CurrentEventSelector ??= Selector.FromName("currentEvent");
+		EventTypeSelector ??= Selector.FromName("type");
+		EventWindowSelector ??= Selector.FromName("window");
+		var eventHandle = NSObject.SendMessage<IntPtr>(app.Handle, CurrentEventSelector);
+		if (eventHandle == IntPtr.Zero)
+			return;
+		if (NSObject.SendMessage<ulong>(eventHandle, EventTypeSelector) != NSEventTypeLeftMouseDown)
+			return;
+		if (NSObject.SendMessage<IntPtr>(eventHandle, EventWindowSelector) != handle)
+			return;
+
+		// convert location of event to the coordinate of client area
+		ContentViewSelector ??= Selector.FromName("contentView");
+		var contentViewHandle = NSObject.SendMessage<IntPtr>(handle, ContentViewSelector);
+		if (contentViewHandle == IntPtr.Zero)
+			return;
+		BoundsSelector ??= Selector.FromName("bounds");
+		ConvertPointFromViewSelector ??= Selector.FromName("convertPoint:fromView:");
+		IsFlippedSelector ??= Selector.FromName("isFlipped");
+		LocationInWindowSelector ??= Selector.FromName("locationInWindow");
+		var locationInWindow = NSObject.SendMessage<NSPoint>(eventHandle, LocationInWindowSelector);
+		var location = NSObject.SendMessage<NSPoint>(contentViewHandle, ConvertPointFromViewSelector, locationInWindow, IntPtr.Zero);
+		if (!NSObject.SendMessage<bool>(contentViewHandle, IsFlippedSelector))
+			location.Y = NSObject.SendMessage<NSRect>(contentViewHandle, BoundsSelector).Size.Height - location.Y;
+
+		// check whether the area moves the window or not in the same way as Avalonia does
+		var visual = window.GetVisualAt(new Point(location.X, location.Y), it =>
+			it is not IInputElement inputElement || (inputElement.IsHitTestVisible && inputElement.IsEffectivelyVisible));
+		if (visual is not null && WindowDecorationProperties.GetElementRole(visual) != WindowDecorationsElementRole.TitleBar)
+			return;
+
+		// start moving the window
+		PerformWindowDragSelector ??= Selector.FromName("performWindowDragWithEvent:");
+		NSObject.SendMessage(handle, PerformWindowDragSelector, eventHandle);
+	}
 
 
 	// Update native parents and enabled states of dialogs owned by the window on macOS.
