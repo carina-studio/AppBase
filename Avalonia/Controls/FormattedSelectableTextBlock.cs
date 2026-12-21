@@ -187,6 +187,17 @@ namespace CarinaStudio.Controls
         
         
         /// <inheritdoc/>
+        protected override Size MeasureOverride(Size availableSize)
+        {
+            // apply the formatted string which is scheduled to be updated, so that the text is measured as it will be shown
+            _ = this.formattedString.String;
+
+            // measure
+            return base.MeasureOverride(availableSize);
+        }
+        
+        
+        /// <inheritdoc/>
         protected override Type StyleKeyOverride => typeof(Avalonia.Controls.SelectableTextBlock);
 
 
