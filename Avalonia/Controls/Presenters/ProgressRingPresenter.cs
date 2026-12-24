@@ -1,7 +1,9 @@
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media;
+using Avalonia.VisualTree;
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 
 namespace CarinaStudio.Controls.Presenters
@@ -79,6 +81,8 @@ namespace CarinaStudio.Controls.Presenters
         // Fields.
         Pen? borderPen;
         long indeterminateProgressAnimationStartTime = -1;
+        bool isAnimationFrameRequested;
+        readonly List<Visual> observedVisuals = new();
         double progressEndAngle = double.NaN;
         StreamGeometry? progressGeometry;
         Pen? progressPen;
@@ -116,7 +120,7 @@ namespace CarinaStudio.Controls.Presenters
         // Animate intermediate progress.
         void AnimateIntermediateProgress()
         {
-            if (!this.GetValue(IsIndeterminateProperty) || this.topLevel is null)
+            if (!this.GetValue(IsIndeterminateProperty) || this.topLevel is null || !this.IsEffectivelyVisible)
                 return;
             if (this.indeterminateProgressAnimationStartTime >= 0)
             {
@@ -125,8 +129,7 @@ namespace CarinaStudio.Controls.Presenters
             }
             else
                 this.indeterminateProgressAnimationStartTime = this.stopwatch.ElapsedMilliseconds;
-            this.renderTimerTickAction ??= this.OnRenderTimerTick;
-            this.topLevel.RequestAnimationFrame(this.renderTimerTickAction);
+            this.RequestNextAnimationFrame();
             this.InvalidateProgressAngles();
         }
 
@@ -215,12 +218,16 @@ namespace CarinaStudio.Controls.Presenters
             base.OnAttachedToVisualTree(e);
             this.stopwatch.Start();
             this.topLevel = TopLevel.GetTopLevel(this);
+            foreach (var visual in this.GetSelfAndVisualAncestors())
+            {
+                visual.PropertyChanged += this.OnObservedVisualPropertyChanged;
+                this.observedVisuals.Add(visual);
+            }
             if (this.GetValue(IsIndeterminateProperty))
             {
                 this.SetValue(IndeterminateProgressProperty, 0);
                 this.indeterminateProgressAnimationStartTime = this.stopwatch.ElapsedMilliseconds;
-                this.renderTimerTickAction ??= this.OnRenderTimerTick;
-                this.topLevel?.RequestAnimationFrame(this.renderTimerTickAction);
+                this.RequestNextAnimationFrame();
             }
         }
 
@@ -228,6 +235,10 @@ namespace CarinaStudio.Controls.Presenters
         /// <inheritdoc/>
         protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
         {
+            // visual ancestors may be unreachable from this control now, so use the visuals collected when attaching
+            foreach (var visual in this.observedVisuals)
+                visual.PropertyChanged -= this.OnObservedVisualPropertyChanged;
+            this.observedVisuals.Clear();
             this.indeterminateProgressAnimationStartTime = -1;
             this.stopwatch.Stop();
             this.topLevel = null;
@@ -235,9 +246,20 @@ namespace CarinaStudio.Controls.Presenters
         }
 
 
+        // Called when property of this control or one of its visual ancestors changed.
+        void OnObservedVisualPropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
+        {
+            if (e.Property == IsVisibleProperty)
+                this.RequestNextAnimationFrame();
+        }
+
+
         // Called when receiving notification from render timer.
-        void OnRenderTimerTick(TimeSpan timeSpan) =>
+        void OnRenderTimerTick(TimeSpan timeSpan)
+        {
+            this.isAnimationFrameRequested = false;
             this.AnimateIntermediateProgress();
+        }
 
 
         /// <inheritdoc/>
@@ -262,8 +284,7 @@ namespace CarinaStudio.Controls.Presenters
                 else if (this.topLevel is not null)
                 {
                     this.SetValue(IndeterminateProgressProperty, 0);
-                    this.renderTimerTickAction ??= this.OnRenderTimerTick;
-                    this.topLevel.RequestAnimationFrame(this.renderTimerTickAction);
+                    this.RequestNextAnimationFrame();
                 }
             }
             else if (property == ProgressProperty)
@@ -399,6 +420,22 @@ namespace CarinaStudio.Controls.Presenters
                     centerY - borderThickness - ringThickness
                 );
             }
+        }
+
+
+        // Request next frame of animation if animation is needed and no frame is pending.
+        void RequestNextAnimationFrame()
+        {
+            if (this.isAnimationFrameRequested
+                || this.topLevel is null
+                || !this.GetValue(IsIndeterminateProperty)
+                || !this.IsEffectivelyVisible)
+            {
+                return;
+            }
+            this.renderTimerTickAction ??= this.OnRenderTimerTick;
+            this.isAnimationFrameRequested = true;
+            this.topLevel.RequestAnimationFrame(this.renderTimerTickAction);
         }
 
 
